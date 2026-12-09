@@ -328,3 +328,6 @@ body { -webkit-touch-callout: none; overscroll-behavior: none; touch-action: man
 .hint { bottom: max(3.2vh, env(safe-area-inset-bottom)); }
 .more { top: max(.6vh, env(safe-area-inset-top)); }
 @media (max-height: 460px) { .hint { bottom: max(1vh, calc(env(safe-area-inset-bottom) - 8px)); } :root { --bs: min(72vh, 44vw); } }
+
+.sheet .row a.pv { font-size: 12px; letter-spacing: .2em; color: var(--ink3); text-decoration: none; border-bottom: 1px solid transparent; padding-bottom: 4px; }
+.sheet .row a.pv:hover { color: var(--ink); border-color: var(--ink3); }

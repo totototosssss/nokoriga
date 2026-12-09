@@ -60,7 +60,8 @@
     if (AC && AC.state !== 'running') AC.resume().catch(() => {});
     return AC;
   }
-  const live = () => !muted && !document.hidden && !!audio();
+  // never schedule while the audio clock is stopped (they would all fire together on resume); the very first sound is the exception
+  const live = () => !muted && !document.hidden && !!audio() && (AC.state === 'running' || AC.currentTime === 0);
   const out = (node, room) => { node.connect(BUS); if (room) { const g = AC.createGain(); g.gain.value = room; node.connect(g); g.connect(ROOM); } };
   function tone(type, f0, f1, t0, dur, peak, room, attack) {
     const o = AC.createOscillator(), g = AC.createGain(); o.type = type; o.frequency.setValueAtTime(f0, t0); if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
@@ -87,7 +88,7 @@
   }
   function tick() { haptic('select'); if (!live()) return; const t = AC.currentTime; tone('triangle', 1650, 1500, t, 0.035, 0.05, 0.3, 0.002); }
   const whoosh = (dist) => noise(0.11 + dist * 0.025, 'bandpass', 480, 2400, 0.085, 0.8, 0.2);
-  const crackle = () => { if (!live()) return; const t = AC.currentTime; noise(0.5, 'highpass', 2400, 6500, 0.1, 0.5, 0.3, t); for (let i = 0; i < 5; i++) noise(0.02, 'bandpass', 1800 + Math.random() * 2500, 900, 0.12, 3, 0.2, t + 0.05 + Math.random() * 0.4); haptic('medium'); };
+  const crackle = () => { haptic('medium'); if (!live()) return; const t = AC.currentTime; noise(0.5, 'highpass', 2400, 6500, 0.1, 0.5, 0.3, t); for (let i = 0; i < 5; i++) noise(0.02, 'bandpass', 1800 + Math.random() * 2500, 900, 0.12, 3, 0.2, t + 0.05 + Math.random() * 0.4); };
   function thud(big) {
     haptic(big ? 'heavy' : 'medium');
     if (!live()) return; const t = AC.currentTime, dur = big ? 1.0 : 0.26;
@@ -99,9 +100,9 @@
   function chime(n) { if (!live()) return; const t = AC.currentTime, f = 587 * Math.pow(2, (Math.min(n, 7) * 2) / 12); [1, 1.5].forEach((r, i) => { tone('triangle', f * r, f * r * 0.995, t + i * 0.055, 0.55, 0.11, 0.7, 0.003); tone('sine', f * r * 2, f * r * 2, t + i * 0.055, 0.2, 0.03, 0.7, 0.003); }); }
   // an おりん: inharmonic partials, each doubled a hair apart so it shimmers as it fades
   function bell(low) {
-    if (!live()) return; const t = AC.currentTime, f = low ? 262 : 523;
+    haptic(low ? 'medium' : 'success'); if (!live()) return; const t = AC.currentTime, f = low ? 262 : 523;
     [[1, 0.17, 4.2], [2.76, 0.07, 2.6], [5.4, 0.03, 1.4], [8.9, 0.012, 0.8]].forEach(([r, a, dur]) => { tone('sine', f * r, f * r, t, dur, a, 0.9, 0.006); tone('sine', f * r * 1.004, f * r * 1.004, t, dur * 0.9, a * 0.6, 0.9, 0.006); });
-    noise(0.03, 'bandpass', 3200, 2400, 0.08, 2, 0.6, t); haptic('success');
+    noise(0.03, 'bandpass', 3200, 2400, 0.08, 2, 0.6, t);
   }
   // the turn comes back to you: two soft plucks
   function yourTurn() { if (!live()) return; const t = AC.currentTime; tone('triangle', 660, 655, t, 0.32, 0.055, 0.8, 0.003); tone('triangle', 880, 874, t + 0.09, 0.4, 0.05, 0.8, 0.003); }
@@ -559,7 +560,8 @@
       for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) { const i = el('i'); if (!r && !c) { i.className = 'c'; i.textContent = E.GLYPH[t]; } else if (shapes[t].some(([a, b]) => a === r && b === c)) i.className = 'd'; g.append(i); }
       d.append(g, document.createTextNode(cap[t])); mv.append(d);
     });
-    const foot = el('div', 'row foot'); foot.append(rowBtn('閉じる', closeSheet));
+    const foot = el('div', 'row foot'), pv = el('a', 'pv', '個人情報の扱い'); pv.href = 'https://totototosssss.github.io/nokoriga/privacy.html'; pv.target = '_blank'; pv.rel = 'noopener';
+    foot.append(rowBtn('閉じる', closeSheet), pv);
     box.append(ol, mv, foot); openSheet(box);
   }
 

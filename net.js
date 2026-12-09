@@ -33,7 +33,7 @@ window.NKNet = (function () {
   function MiniMqtt(relay) {
     const self = this, H = {}, enc = new TextEncoder(), dec = new TextDecoder();
     const url = typeof relay === 'string' ? relay : relay.url;
-    let ws = null, buf = new Uint8Array(0), pid = 1, ping = 0, dead = false, backoff = 2000, wait = 0;
+    let ws = null, buf = new Uint8Array(0), pid = 1, ping = 0, dead = false, backoff = 2000, wait = 0, rx = 0, seen = 0, skip = 0, probe = 0;
     const str = (t) => { const b = enc.encode(t), o = new Uint8Array(b.length + 2); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; };
     const pkt = (h, parts) => {
       let n = 0; parts.forEach((x) => { n += x.length; });
@@ -48,19 +48,36 @@ window.NKNet = (function () {
     this.subscribe = (t) => send(pkt(0x82, [nextId(), str(t), new Uint8Array([0])]));
     this.unsubscribe = (t) => send(pkt(0xA2, [nextId(), str(t)]));
     this.publish = (t, payload, o) => send(pkt(0x30 | (o && o.retain ? 1 : 0), [str(t), enc.encode(payload)]));
-    this.kick = () => { if (!dead && (!ws || ws.readyState > 1)) { clearTimeout(wait); backoff = 2000; open(); } };
+    // Anything received proves the line is alive. A socket can look open long after the other end is gone
+    // (a phone coming back from the background, Wi-Fi with no upstream), so silence is checked, not assumed.
+    function drop() { const old = ws; ws = null; clearInterval(ping); clearTimeout(probe); if (self._up) { self._up = false; emit('close'); } if (old) { try { old.close(); } catch (e) {} } }
+    function reopen() { if (dead) return; drop(); clearTimeout(wait); backoff = 2000; open(); }
+    this.kick = () => {
+      if (dead) return;
+      if (!ws || ws.readyState > 1) return reopen();
+      if (ws.readyState !== 1 || !self._up) return;
+      const before = rx; send(new Uint8Array([0xC0, 0])); clearTimeout(probe);
+      probe = setTimeout(() => { if (rx === before) reopen(); }, 4000);
+    };
+    this.stop = () => { dead = true; clearTimeout(wait); drop(); };
     function retry() { if (dead) return; clearTimeout(wait); wait = setTimeout(open, backoff); backoff = Math.min(15000, backoff * 1.6); }
     function open() {
       if (dead) return;
       let sock; try { sock = new WebSocket(url, 'mqtt'); } catch (e) { return retry(); }
-      ws = sock; sock.binaryType = 'arraybuffer'; buf = new Uint8Array(0);
+      clearInterval(ping); if (self._up) { self._up = false; emit('close'); }
+      ws = sock; sock.binaryType = 'arraybuffer'; buf = new Uint8Array(0); skip = 0;
       const guard = setTimeout(() => { if (sock === ws && !self._up) { try { sock.close(); } catch (e) {} } }, 9000);
       sock.onopen = () => {
         const user = relay.username, pass = relay.password, parts = [str('MQTT'), new Uint8Array([4, 2 | (user ? 0x80 : 0) | (user && pass ? 0x40 : 0), 0, 30]), str('nk_' + Math.random().toString(36).slice(2, 12))];
         if (user) { parts.push(str(user)); if (pass) parts.push(str(pass)); }
         send(pkt(0x10, parts));
       };
-      sock.onmessage = (e) => { if (sock !== ws) return; const inb = new Uint8Array(e.data), nb = new Uint8Array(buf.length + inb.length); nb.set(buf); nb.set(inb, buf.length); buf = nb; parse(); };
+      sock.onmessage = (e) => {
+        if (sock !== ws) return; rx++; seen = Date.now();
+        let inb = new Uint8Array(e.data);
+        if (skip) { const k = Math.min(skip, inb.length); skip -= k; inb = inb.subarray(k); if (!inb.length) return; }
+        const nb = new Uint8Array(buf.length + inb.length); nb.set(buf); nb.set(inb, buf.length); buf = nb; parse();
+      };
       sock.onclose = () => { clearTimeout(guard); if (sock !== ws) return; clearInterval(ping); if (self._up) { self._up = false; emit('close'); } retry(); };
       sock.onerror = () => {};
     }
@@ -69,12 +86,20 @@ window.NKNet = (function () {
         if (buf.length < 2) return;
         let mul = 1, len = 0, i = 1, b = 0;
         do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while ((b & 128) && i < 5);
-        if ((b & 128) || len > 262144) { try { ws.close(); } catch (e) {} return; }
+        if (b & 128) { try { ws.close(); } catch (e) {} return; }
+        if (len > 262144) {                       // far too big to be ours: step over it rather than drop the line
+          const total = i + len; if (buf.length >= total) { buf = buf.slice(total); continue; }
+          skip = total - buf.length; buf = new Uint8Array(0); return;
+        }
         if (buf.length < i + len) return;
         const h = buf[0], body = buf.slice(i, i + len); buf = buf.slice(i + len);
         const type = h >> 4;
         if (type === 2) {
-          if (body[1] === 0) { self._up = true; backoff = 2000; clearInterval(ping); ping = setInterval(() => send(new Uint8Array([0xC0, 0])), 25000); emit('connect'); }
+          if (body[1] === 0) {
+            self._up = true; backoff = 2000; seen = Date.now(); clearInterval(ping);
+            ping = setInterval(() => { if (Date.now() - seen > 70000) return reopen(); send(new Uint8Array([0xC0, 0])); }, 25000);
+            emit('connect');
+          }
           else { try { ws.close(); } catch (e) {} }
         } else if (type === 3 && body.length >= 2) {
           const tl = (body[0] << 8) | body[1]; if (2 + tl > body.length) continue;
@@ -89,7 +114,7 @@ window.NKNet = (function () {
   const clients = [];
   function subAll(c) {
     if (code) c.subscribe(ROOT + 'm/' + code + '/#');
-    c.subscribe(ROOT + 'lobby');
+    if (onLobby) c.subscribe(ROOT + 'lobby');
     for (const k in mine) c.publish(ROOT + 'm/' + code + '/s' + k, JSON.stringify(mine[k]), { retain: true });
   }
   async function startMqtt() {
@@ -185,6 +210,10 @@ window.NKNet = (function () {
     };
     beat(); seekTimer = setInterval(beat, 1500);
   }
-  function listen(cb) { onLobby = cb; if (cb) startMqtt(); }
+  function listen(cb) {
+    const had = !!onLobby; onLobby = cb;
+    if (cb) { startMqtt(); if (!had) clients.forEach((c) => { if (c._up) c.subscribe(ROOT + 'lobby'); }); }
+    else if (had) clients.forEach((c) => { if (c._up) c.unsubscribe(ROOT + 'lobby'); });
+  }
   return { open, publish, close, seek, listen, status: () => Object.assign({}, up), onStatus: (f) => { onStatus = f; stat(); }, inArtifact };
 })();
