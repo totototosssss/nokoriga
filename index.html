@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>残り香</title>
+<meta name="description" content="残り香(のこりが)は七×七の盤で遊ぶ二人用の対戦ボードゲーム。手ごとに線香が燃え、長く残しているほうが続けて指せる。芯を取るか、燃え尽きたときに香炉を多く押さえたほうが勝ち。六人の香主から一人を選び、AI・合言葉でのオンライン対局・一台でのふたり対局ができる。横画面で、和紙と墨と木の盤の見た目。将棋やチェスに近い抽象戦略ゲーム。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;600;800&family=Yuji+Syuku&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" data-screen="home">
+
+  <section id="home" class="screen">
+    <div class="home-art"><img src="hero.jpg" alt="" onerror="this.remove()"></div>
+    <h1>残り香</h1>
+    <p class="lead">線香が尽きるまえに、芯を取れ。</p>
+    <nav class="menu">
+      <button data-act="ai"><b>稽古</b><span>ひとりで</span></button>
+      <button data-act="net"><b>対局</b><span>遠くの誰かと</span></button>
+      <button data-act="local"><b>差し向かい</b><span>一台を挟んで</span></button>
+      <button data-act="rules"><b>手引き</b></button>
+    </nav>
+    <p class="rank" id="homeRank"></p>
+  </section>
+
+  <section id="pick" class="screen">
+    <figure class="pick-art" id="pickArt"><img alt=""><span class="crest"></span></figure>
+    <ul class="roster" id="roster"></ul>
+    <div class="dossier">
+      <p class="step" id="pickStep"></p>
+      <h2><span id="pkName"></span><small id="pkYomi"></small></h2>
+      <p class="bio" id="pkBio"></p>
+      <p class="ability" id="pkAbility"></p>
+      <p class="detail" id="pkDetail"></p>
+      <p class="quote" id="pkQuote"></p>
+      <div class="opts" id="pickOpts"></div>
+      <div class="acts"><button class="go" id="pickGo">はじめる</button><button class="ghost" data-act="home">戻る</button></div>
+    </div>
+  </section>
+
+  <section id="game" class="screen">
+    <div class="wing l" id="wingL"></div>
+    <div class="stage">
+      <div class="stick" id="stickL"></div>
+      <div class="board" id="board"></div>
+      <div class="stick" id="stickR"></div>
+    </div>
+    <div class="wing r" id="wingR"></div>
+    <p class="hint" id="hint"></p>
+    <button class="more" id="btnMore" aria-label="品書き"><i></i><i></i><i></i></button>
+  </section>
+
+  <div class="sheet" id="sheet" hidden><div class="sheet-in" id="sheetIn"></div></div>
+  <div class="turn-device"><p>横にして<br>お使いください</p></div>
+</div>
+<script src="engine.js"></script>
+<script src="net.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
