@@ -582,7 +582,10 @@
     if (PK.mode === 'net') {
       o.append(seg('席', [['host', '設ける'], ['join', '合言葉で着く'], ['quick', '野試合']], PK.net, (k) => { PK.net = k; pickRender(); }));
       const row = el('div', 'seg');
-      if (PK.net === 'join') { const inp = el('input'); inp.placeholder = '合言葉'; inp.maxLength = 5; inp.value = PK.code; inp.autocapitalize = 'characters'; inp.oninput = () => { PK.code = inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); }; row.append(el('span', '', '合言葉'), inp); o.append(row); }
+      if (PK.net === 'join') { const inp = el('input'); inp.placeholder = '合言葉'; inp.maxLength = 5; inp.value = PK.code; inp.autocapitalize = 'characters'; inp.setAttribute('inputmode', 'email'); inp.setAttribute('autocorrect', 'off'); inp.autocomplete = 'off'; inp.spellcheck = false; inp.enterKeyHint = 'go';
+        inp.oninput = (e) => { if (e && e.isComposing) return; PK.code = inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); };
+        inp.addEventListener('compositionend', () => inp.oninput());
+        inp.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { inp.blur(); $('#pickGo').click(); } }; row.append(el('span', '', '合言葉'), inp); o.append(row); }
       if (NAMES) { const row2 = el('div', 'seg'), nm = el('input'); nm.placeholder = '名無し'; nm.maxLength = 10; nm.value = nick(); nm.oninput = () => store.set('nick', nm.value.trim()); row2.append(el('span', '', '名乗り'), nm); o.append(row2); }
     }
     $('#pickGo').textContent = PK.mode === 'local' && PK.step === 0 ? '次へ' : PK.mode === 'net' && PK.net === 'join' ? '席に着く' : PK.mode === 'net' && PK.net === 'quick' ? '相手を探す' : PK.mode === 'net' ? '席を設ける' : 'はじめる';
@@ -688,7 +691,7 @@
     netReset(); NET.active = true; NET.code = code; NET.seat = -1;
     waitSheet(quick ? 'quick' : 'join'); if (!quick) setHash(code);
     const gen = NET.gen;
-    NET.timer = setTimeout(() => { if (gen !== NET.gen || !NET.active || NET.g > 0) return; if (quick) netHost(true); else waitSheet('none'); }, quick ? 8000 : 12000);
+    NET.timer = setTimeout(() => { if (gen !== NET.gen || !NET.active || NET.g > 0) return; if (quick) netHost(true); else waitSheet(NET.st[0] ? 'wait' : 'none'); }, quick ? 8000 : 12000);
     await netOpen();
   }
   function claim() {

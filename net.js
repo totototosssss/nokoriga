@@ -20,7 +20,7 @@ window.NKNet = (function () {
   // ---- BroadcastChannel (other tabs of this browser)
   let bc = null;
   try {
-    bc = new BroadcastChannel('nokoriga-v1'); up.bc = true;
+    bc = new BroadcastChannel('nokoriga-v1'); up.bc = !window.NK_NATIVE;   // an app has no second window to talk to
     bc.onmessage = (e) => {
       const d = e.data || {};
       if (d.k === 'seat' && d.code === code) route(d.seat, d.obj);
