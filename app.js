@@ -32,7 +32,8 @@
   };
   const IDS = E.CHAR_IDS;
   const LEVELS = { easy: { label: '初心', timeMs: 250, maxDepth: 2, noise: 90 }, mid: { label: '手練', timeMs: 700, maxDepth: 4, noise: 12 }, hard: { label: '達人', timeMs: 2600, maxDepth: 9, noise: 0 } };
-  const nick = () => (store.get('nick', '') || '').slice(0, 10);
+  const NAMES = !(window.NK_CONFIG && window.NK_CONFIG.names === false);
+  const nick = () => (NAMES ? (store.get('nick', '') || '').slice(0, 10) : '');
   // 番付: an Elo number kept on this device. Honest by convention only — a server-kept ladder can replace settleRating() later.
   const RANKS = [[2000, '香神'], [1800, '香聖'], [1650, '香匠'], [1500, '香司'], [1350, '香守'], [0, '見習']];
   const AI_RATE = { easy: 1200, mid: 1500, hard: 1800 };
@@ -40,41 +41,75 @@
   const rateNow = () => clampRate(parseInt(store.get('rate', '1500'), 10));
   const rankOf = (r) => RANKS.find((x) => r >= x[0])[1];
 
-  // ───────── sound (synthesised: wood click, low thud, a small bell)
-  let AC = null, muted = store.get('mute', '0') === '1';
-  function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); return AC; }
+  // ───────── sound: everything is synthesised. One bus: voices → master → compressor → out, with a short room send.
+  const CFG = window.NK_CONFIG || {};
+  let AC = null, muted = store.get('mute', '0') === '1', BUS = null, ROOM = null, lastHit = 0;
+  function audio() {
+    if (!AC) {
+      try {
+        AC = new (window.AudioContext || window.webkitAudioContext)();
+        const comp = AC.createDynamicsCompressor(); comp.threshold.value = -16; comp.knee.value = 18; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.18;
+        BUS = AC.createGain(); BUS.gain.value = 0.9; BUS.connect(comp); comp.connect(AC.destination);
+        // a small wooden room: 0.9 s of decaying noise as the impulse
+        const len = Math.floor(AC.sampleRate * 0.9), ir = AC.createBuffer(2, len, AC.sampleRate);
+        for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
+        const conv = AC.createConvolver(); conv.buffer = ir; const wet = AC.createGain(); wet.gain.value = 0.16;
+        ROOM = AC.createGain(); ROOM.connect(conv); conv.connect(wet); wet.connect(comp);
+      } catch (e) { AC = null; }
+    }
+    if (AC && AC.state !== 'running') AC.resume().catch(() => {});
+    return AC;
+  }
+  const live = () => !muted && !document.hidden && !!audio();
+  const out = (node, room) => { node.connect(BUS); if (room) { const g = AC.createGain(); g.gain.value = room; node.connect(g); g.connect(ROOM); } };
+  function tone(type, f0, f1, t0, dur, peak, room, attack) {
+    const o = AC.createOscillator(), g = AC.createGain(); o.type = type; o.frequency.setValueAtTime(f0, t0); if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(peak, t0 + (attack || 0.004)); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); out(g, room); o.start(t0); o.stop(t0 + dur + 0.05);
+  }
+  function noise(dur, type, f0, f1, gain, q, room, at) {
+    if (!live()) return; const t = at || AC.currentTime, n = Math.max(1, Math.floor(AC.sampleRate * dur)), buf = AC.createBuffer(1, n, AC.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+    const src = AC.createBufferSource(); src.buffer = buf; const f = AC.createBiquadFilter(); f.type = type; f.Q.value = q || 1; f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = AC.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(gain, t + Math.min(0.012, dur * 0.25)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f); f.connect(g); out(g, room || 0); src.start(t);
+  }
+  function haptic(kind) { try { window.webkit.messageHandlers.nk.postMessage({ haptic: kind }); } catch (e) {} }
+  // a disc set down on wood: a dry click, two short body partials, and a little weight underneath
   function clack(strength) {
-    if (muted || !audio()) return;
-    const t = AC.currentTime, v = (strength || 1) * (0.9 + Math.random() * 0.2), pitch = 0.97 + Math.random() * 0.06;
-    const len = 0.05, buf = AC.createBuffer(1, AC.sampleRate * len, AC.sampleRate), d = buf.getChannelData(0);
-    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
-    const n = AC.createBufferSource(); n.buffer = buf;
-    const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 2100 * pitch; bp.Q.value = 1.4;
-    const g = AC.createGain(); g.gain.value = 0.5 * v; n.connect(bp).connect(g).connect(AC.destination); n.start(t);
-    const o = AC.createOscillator(), og = AC.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(210 * pitch, t); o.frequency.exponentialRampToValueAtTime(90, t + 0.09);
-    og.gain.setValueAtTime(0.34 * v, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.12); o.connect(og).connect(AC.destination); o.start(t); o.stop(t + 0.14);
+    haptic(strength > 1.1 ? 'medium' : 'light');
+    if (!live()) return; const t = AC.currentTime; if (t - lastHit < 0.03) return; lastHit = t;
+    const v = (strength || 1) * (0.9 + Math.random() * 0.2), p = 0.96 + Math.random() * 0.08;
+    noise(0.014, 'highpass', 2600 * p, 5200 * p, 0.34 * v, 0.7, 0.25, t);
+    tone('sine', 1180 * p, 1040 * p, t, 0.05, 0.16 * v, 0.5);
+    tone('triangle', 430 * p, 370 * p, t, 0.09, 0.26 * v, 0.5);
+    tone('sine', 170 * p, 82, t, 0.13, 0.3 * v, 0.2);
   }
-  function tick() { if (muted || !audio()) return; const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain(); o.type = 'triangle'; o.frequency.value = 1500; g.gain.setValueAtTime(0.05, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.04); o.connect(g).connect(AC.destination); o.start(t); o.stop(t + 0.05); }
-  function bell() {
-    if (muted || !audio()) return; const t = AC.currentTime;
-    [[523, 0.16, 3.6], [1440, 0.07, 2.2], [2830, 0.03, 1.2]].forEach(([f, a, dur]) => { const o = AC.createOscillator(), g = AC.createGain(); o.type = 'sine'; o.frequency.value = f; g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(a, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0001, t + dur); o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + 0.1); });
-  }
-  function noise(dur, type, f0, f1, gain, q) {
-    if (muted || !audio()) return; const t = AC.currentTime, buf = AC.createBuffer(1, AC.sampleRate * dur, AC.sampleRate), d = buf.getChannelData(0);
-    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    const n = AC.createBufferSource(); n.buffer = buf; const f = AC.createBiquadFilter(); f.type = type; f.Q.value = q || 1; f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
-    const g = AC.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(gain, t + dur * 0.25); g.gain.exponentialRampToValueAtTime(0.0001, t + dur); n.connect(f).connect(g).connect(AC.destination); n.start(t);
-  }
-  const whoosh = (dist) => noise(0.1 + dist * 0.025, 'bandpass', 500, 2600, 0.1, 0.8);
-  const crackle = () => { noise(0.5, 'highpass', 2500, 6000, 0.12, 0.5); setTimeout(() => noise(0.12, 'bandpass', 900, 300, 0.2, 2), 380); };
+  function tick() { haptic('select'); if (!live()) return; const t = AC.currentTime; tone('triangle', 1650, 1500, t, 0.035, 0.05, 0.3, 0.002); }
+  const whoosh = (dist) => noise(0.11 + dist * 0.025, 'bandpass', 480, 2400, 0.085, 0.8, 0.2);
+  const crackle = () => { if (!live()) return; const t = AC.currentTime; noise(0.5, 'highpass', 2400, 6500, 0.1, 0.5, 0.3, t); for (let i = 0; i < 5; i++) noise(0.02, 'bandpass', 1800 + Math.random() * 2500, 900, 0.12, 3, 0.2, t + 0.05 + Math.random() * 0.4); haptic('medium'); };
   function thud(big) {
-    if (muted || !audio()) return; const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain(), dur = big ? 0.9 : 0.24;
-    o.type = 'sine'; o.frequency.setValueAtTime(big ? 95 : 130, t); o.frequency.exponentialRampToValueAtTime(big ? 32 : 48, t + dur);
-    g.gain.setValueAtTime(big ? 0.9 : 0.6, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur); o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + 0.05);
-    noise(big ? 0.35 : 0.09, 'lowpass', 1800, 200, big ? 0.5 : 0.3, 0.7);
+    haptic(big ? 'heavy' : 'medium');
+    if (!live()) return; const t = AC.currentTime, dur = big ? 1.0 : 0.26;
+    tone('sine', big ? 98 : 136, big ? 30 : 46, t, dur, big ? 0.85 : 0.55, big ? 0.6 : 0.3, 0.003);
+    noise(big ? 0.4 : 0.1, 'lowpass', 1900, 180, big ? 0.45 : 0.28, 0.7, 0.4, t);
+    if (big) tone('sine', 49, 26, t + 0.02, 1.3, 0.5, 0.3, 0.01);
   }
-  function chime(n) { if (muted || !audio()) return; const t = AC.currentTime; [0, 7].forEach((semi, i) => { const o = AC.createOscillator(), g = AC.createGain(); o.type = 'triangle'; o.frequency.value = 587 * Math.pow(2, (n * 2 + semi) / 12); g.gain.setValueAtTime(0.0001, t + i * 0.06); g.gain.exponentialRampToValueAtTime(0.11, t + i * 0.06 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.06 + 0.5); o.connect(g).connect(AC.destination); o.start(t + i * 0.06); o.stop(t + i * 0.06 + 0.55); }); }
-  document.addEventListener('pointerdown', audio, { once: true });
+  // 連撃: a plucked string, one step higher each time
+  function chime(n) { if (!live()) return; const t = AC.currentTime, f = 587 * Math.pow(2, (Math.min(n, 7) * 2) / 12); [1, 1.5].forEach((r, i) => { tone('triangle', f * r, f * r * 0.995, t + i * 0.055, 0.55, 0.11, 0.7, 0.003); tone('sine', f * r * 2, f * r * 2, t + i * 0.055, 0.2, 0.03, 0.7, 0.003); }); }
+  // an おりん: inharmonic partials, each doubled a hair apart so it shimmers as it fades
+  function bell(low) {
+    if (!live()) return; const t = AC.currentTime, f = low ? 262 : 523;
+    [[1, 0.17, 4.2], [2.76, 0.07, 2.6], [5.4, 0.03, 1.4], [8.9, 0.012, 0.8]].forEach(([r, a, dur]) => { tone('sine', f * r, f * r, t, dur, a, 0.9, 0.006); tone('sine', f * r * 1.004, f * r * 1.004, t, dur * 0.9, a * 0.6, 0.9, 0.006); });
+    noise(0.03, 'bandpass', 3200, 2400, 0.08, 2, 0.6, t); haptic('success');
+  }
+  // the turn comes back to you: two soft plucks
+  function yourTurn() { if (!live()) return; const t = AC.currentTime; tone('triangle', 660, 655, t, 0.32, 0.055, 0.8, 0.003); tone('triangle', 880, 874, t + 0.09, 0.4, 0.05, 0.8, 0.003); }
+  // incense, now and then: a faint crackle while a game is on
+  let ambT = 0;
+  function ambience() { clearTimeout(ambT); ambT = setTimeout(() => { if (app.dataset.screen === 'game' && !document.hidden && live()) noise(0.018, 'bandpass', 2500 + Math.random() * 3000, 1500, 0.022, 4, 0.5); ambience(); }, 3500 + Math.random() * 7000); }
+  ['pointerdown', 'touchend', 'keydown'].forEach((ev) => document.addEventListener(ev, audio, { passive: true }));
+  document.addEventListener('visibilitychange', () => { if (!AC) return; if (document.hidden) AC.suspend().catch(() => {}); else if (!muted) AC.resume().catch(() => {}); });
 
   // ───────── ink, sparks and smoke on one canvas above the table
   const FX = (() => {
@@ -324,7 +359,11 @@
     refresh(); afterTurn();
   }
   function enqueue(m) { const gen = GEN; G.seq.push(m); G.q = G.q.then(() => commit(m, gen)).catch((e) => console.error(e)); }
-  function afterTurn() { if (G.mode === 'ai' && idle() && E.toMove(G.s) === G.aiP) aiGo(); }
+  function afterTurn() {
+    const tm = E.toMove(G.s), last = G.log.length ? G.log[G.log.length - 1].p : -1;
+    if (G.mode !== 'local' && idle() && tm === G.view && last !== G.view) yourTurn();
+    if (G.mode === 'ai' && idle() && tm === G.aiP) aiGo();
+  }
   function play(m) {            // a move made by a human at this screen
     if (G.mode === 'net') { NET.mine.moves.push(m); netPub(); }
     enqueue(m);
@@ -433,7 +472,7 @@
     refresh(); wingOf(w).classList.remove('rest'); wingOf(1 - w).classList.add('rest');
     const gen = GEN;
     mood(w, 'joy'); mood(1 - w, 'hurt');
-    setTimeout(bell, 250); say(w, 'win'); setTimeout(() => { if (gen === GEN) say(1 - w, 'lose'); }, 1500);
+    setTimeout(() => bell(G.mode !== 'local' && w !== G.view), 250); say(w, 'win'); setTimeout(() => { if (gen === GEN) say(1 - w, 'lose'); }, 1500);
     G.res = { w, why, rt };
     setTimeout(() => { if (gen === GEN) resultSheet(w, why, rt); }, 2100);
   }
@@ -542,7 +581,7 @@
       o.append(seg('席', [['host', '設ける'], ['join', '合言葉で着く'], ['quick', '野試合']], PK.net, (k) => { PK.net = k; pickRender(); }));
       const row = el('div', 'seg');
       if (PK.net === 'join') { const inp = el('input'); inp.placeholder = '合言葉'; inp.maxLength = 5; inp.value = PK.code; inp.autocapitalize = 'characters'; inp.oninput = () => { PK.code = inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); }; row.append(el('span', '', '合言葉'), inp); o.append(row); }
-      const row2 = el('div', 'seg'), nm = el('input'); nm.placeholder = '名無し'; nm.maxLength = 10; nm.value = nick(); nm.oninput = () => store.set('nick', nm.value.trim()); row2.append(el('span', '', '名乗り'), nm); o.append(row2);
+      if (NAMES) { const row2 = el('div', 'seg'), nm = el('input'); nm.placeholder = '名無し'; nm.maxLength = 10; nm.value = nick(); nm.oninput = () => store.set('nick', nm.value.trim()); row2.append(el('span', '', '名乗り'), nm); o.append(row2); }
     }
     $('#pickGo').textContent = PK.mode === 'local' && PK.step === 0 ? '次へ' : PK.mode === 'net' && PK.net === 'join' ? '席に着く' : PK.mode === 'net' && PK.net === 'quick' ? '相手を探す' : PK.mode === 'net' ? '席を設ける' : 'はじめる';
   }
@@ -694,7 +733,7 @@
     if (NET.g !== g) {
       clearTimeout(NET.timer); setHash(NET.code);
       NET.g = g; const seed = E.hash(NET.code + '#' + NET.mid + '#' + a.opp + '#' + g); NET.first = ((seed >>> 7) ^ g) & 1;
-      startGame({ mode: 'net', seed, chars: [NET.st[NET.first].ch, NET.st[1 - NET.first].ch], names: [NET.st[NET.first].name.slice(0, 10), NET.st[1 - NET.first].name.slice(0, 10)], view: NET.seat === NET.first ? 0 : 1, oppRate: NET.st[1 - NET.seat].r });
+      startGame({ mode: 'net', seed, chars: [NET.st[NET.first].ch, NET.st[1 - NET.first].ch], names: NAMES ? [NET.st[NET.first].name.slice(0, 10), NET.st[1 - NET.first].name.slice(0, 10)] : ['', ''], view: NET.seat === NET.first ? 0 : 1, oppRate: NET.st[1 - NET.seat].r });
     }
     const s = E.newGame({ seed: G.seed, chars: G.chars }), idx = [0, 0], L = [];
     for (;;) { const p = E.toMove(s); if (p < 0) break; const seat = p === 0 ? NET.first : 1 - NET.first, list = NET.st[seat].moves; if (idx[seat] >= list.length) break; const m = list[idx[seat]++]; if (!E.genMoves(s, p, [], false).includes(m)) { if (seat !== NET.seat) setTimeout(() => hint('掟に合わない手が届いた。受け取らない。'), 0); break; } E.make(s, m, p); L.push(m); }
@@ -715,7 +754,7 @@
   }
 
   // ───────── first paint
-  show('home'); homeRank();
+  show('home'); homeRank(); ambience();
   const hm = (location.hash || '').match(/^#r-([A-Za-z0-9]{4,6})$/);
   if (hm) { PK.net = 'join'; PK.code = hm[1].toUpperCase(); openPick('net'); }
   if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) window.__nk = { G, NET, E, startGame };

@@ -5,7 +5,9 @@
 window.NKNet = (function () {
   'use strict';
   const ROOT = 'nokoriga/v1/';
-  const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+  // Relays are plain MQTT-over-WebSocket brokers. Override with window.NK_CONFIG.relays = ['wss://…', { url, username, password }].
+  const CFG = window.NK_CONFIG || {};
+  const BROKERS = Array.isArray(CFG.relays) && CFG.relays.length ? CFG.relays : ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
   const inArtifact = typeof window.claude !== 'undefined' && window.claude && typeof window.claude.use === 'function';
   let code = null, onSeat = null, onLobby = null, onStatus = null;
   const mine = {};           // seat -> last published obj (for re-announce)
@@ -27,38 +29,77 @@ window.NKNet = (function () {
     };
   } catch (e) { bc = null; }
 
-  // ---- MQTT relays (the public road)
-  const clients = [];
-  let mqttLoading = null;
-  function loadMqtt() {
-    if (inArtifact) return Promise.resolve(false);   // sockets to other hosts are blocked there
-    if (window.mqtt) return Promise.resolve(true);
-    if (mqttLoading) return mqttLoading;
-    mqttLoading = new Promise((res) => {
-      const s = document.createElement('script');
-      s.src = 'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js';
-      s.onload = () => res(!!window.mqtt); s.onerror = () => res(false);
-      document.head.appendChild(s);
-    });
-    return mqttLoading;
+  // ---- MQTT relays (the public road). A small MQTT 3.1.1 client lives here, so nothing is loaded from other sites.
+  function MiniMqtt(relay) {
+    const self = this, H = {}, enc = new TextEncoder(), dec = new TextDecoder();
+    const url = typeof relay === 'string' ? relay : relay.url;
+    let ws = null, buf = new Uint8Array(0), pid = 1, ping = 0, dead = false, backoff = 2000, wait = 0;
+    const str = (t) => { const b = enc.encode(t), o = new Uint8Array(b.length + 2); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; };
+    const pkt = (h, parts) => {
+      let n = 0; parts.forEach((x) => { n += x.length; });
+      const len = []; let x = n; do { let d = x % 128; x = Math.floor(x / 128); if (x > 0) d |= 128; len.push(d); } while (x > 0);
+      const o = new Uint8Array(1 + len.length + n); o[0] = h; o.set(len, 1); let off = 1 + len.length; parts.forEach((q) => { o.set(q, off); off += q.length; }); return o;
+    };
+    const nextId = () => { const id = pid; pid = pid >= 65535 ? 1 : pid + 1; return new Uint8Array([id >> 8, id & 255]); };
+    const send = (u8) => { if (ws && ws.readyState === 1) { try { ws.send(u8); return true; } catch (e) {} } return false; };
+    const emit = (ev, a, b) => { (H[ev] || []).forEach((f) => { try { f(a, b); } catch (e) { console.error(e); } }); };
+    this._up = false;
+    this.on = (ev, f) => { (H[ev] = H[ev] || []).push(f); return self; };
+    this.subscribe = (t) => send(pkt(0x82, [nextId(), str(t), new Uint8Array([0])]));
+    this.unsubscribe = (t) => send(pkt(0xA2, [nextId(), str(t)]));
+    this.publish = (t, payload, o) => send(pkt(0x30 | (o && o.retain ? 1 : 0), [str(t), enc.encode(payload)]));
+    this.kick = () => { if (!dead && (!ws || ws.readyState > 1)) { clearTimeout(wait); backoff = 2000; open(); } };
+    function retry() { if (dead) return; clearTimeout(wait); wait = setTimeout(open, backoff); backoff = Math.min(15000, backoff * 1.6); }
+    function open() {
+      if (dead) return;
+      let sock; try { sock = new WebSocket(url, 'mqtt'); } catch (e) { return retry(); }
+      ws = sock; sock.binaryType = 'arraybuffer'; buf = new Uint8Array(0);
+      const guard = setTimeout(() => { if (sock === ws && !self._up) { try { sock.close(); } catch (e) {} } }, 9000);
+      sock.onopen = () => {
+        const user = relay.username, pass = relay.password, parts = [str('MQTT'), new Uint8Array([4, 2 | (user ? 0x80 : 0) | (user && pass ? 0x40 : 0), 0, 30]), str('nk_' + Math.random().toString(36).slice(2, 12))];
+        if (user) { parts.push(str(user)); if (pass) parts.push(str(pass)); }
+        send(pkt(0x10, parts));
+      };
+      sock.onmessage = (e) => { if (sock !== ws) return; const inb = new Uint8Array(e.data), nb = new Uint8Array(buf.length + inb.length); nb.set(buf); nb.set(inb, buf.length); buf = nb; parse(); };
+      sock.onclose = () => { clearTimeout(guard); if (sock !== ws) return; clearInterval(ping); if (self._up) { self._up = false; emit('close'); } retry(); };
+      sock.onerror = () => {};
+    }
+    function parse() {
+      for (;;) {
+        if (buf.length < 2) return;
+        let mul = 1, len = 0, i = 1, b = 0;
+        do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while ((b & 128) && i < 5);
+        if ((b & 128) || len > 262144) { try { ws.close(); } catch (e) {} return; }
+        if (buf.length < i + len) return;
+        const h = buf[0], body = buf.slice(i, i + len); buf = buf.slice(i + len);
+        const type = h >> 4;
+        if (type === 2) {
+          if (body[1] === 0) { self._up = true; backoff = 2000; clearInterval(ping); ping = setInterval(() => send(new Uint8Array([0xC0, 0])), 25000); emit('connect'); }
+          else { try { ws.close(); } catch (e) {} }
+        } else if (type === 3 && body.length >= 2) {
+          const tl = (body[0] << 8) | body[1]; if (2 + tl > body.length) continue;
+          const topic = dec.decode(body.subarray(2, 2 + tl)), qos = (h >> 1) & 3; let off = 2 + tl;
+          if (qos) { if (qos === 1 && off + 2 <= body.length) send(new Uint8Array([0x40, 2, body[off], body[off + 1]])); off += 2; }
+          emit('message', topic, dec.decode(body.subarray(Math.min(off, body.length))));
+        }
+      }
+    }
+    open();
   }
+  const clients = [];
   function subAll(c) {
-    if (code) c.subscribe(ROOT + 'm/' + code + '/#', { qos: 1 });
-    c.subscribe(ROOT + 'lobby', { qos: 0 });
-    for (const k in mine) c.publish(ROOT + 'm/' + code + '/s' + k, JSON.stringify(mine[k]), { retain: true, qos: 1 });
+    if (code) c.subscribe(ROOT + 'm/' + code + '/#');
+    c.subscribe(ROOT + 'lobby');
+    for (const k in mine) c.publish(ROOT + 'm/' + code + '/s' + k, JSON.stringify(mine[k]), { retain: true });
   }
   async function startMqtt() {
-    if (clients.length || !(await loadMqtt())) return;
-    BROKERS.forEach((url) => {
-      let c;
-      try { c = window.mqtt.connect(url, { clientId: 'nk_' + Math.random().toString(36).slice(2, 12), clean: true, reconnectPeriod: 4000, connectTimeout: 9000, keepalive: 30 }); }
-      catch (e) { return; }
-      c._up = false;
-      c.on('connect', () => { if (!c._up) { c._up = true; up.mqtt++; stat(); } subAll(c); });
-      c.on('close', () => { if (c._up) { c._up = false; up.mqtt--; stat(); } });
-      c.on('error', () => {});
+    if (clients.length || inArtifact || typeof WebSocket === 'undefined') return;   // inside an artifact, sockets to other hosts are blocked
+    BROKERS.forEach((relay) => {
+      const c = new MiniMqtt(relay);
+      c.on('connect', () => { up.mqtt++; stat(); subAll(c); });
+      c.on('close', () => { up.mqtt = Math.max(0, up.mqtt - 1); stat(); });
       c.on('message', (topic, payload) => {
-        let d; try { d = JSON.parse(payload.toString()); } catch (e) { return; }
+        let d; try { d = JSON.parse(payload); } catch (e) { return; }
         if (!d || typeof d !== 'object') return;
         if (topic === ROOT + 'lobby') return lobby(d);
         const m = topic.match(/\/m\/([A-Za-z0-9]+)\/s([01])$/);
@@ -67,6 +108,7 @@ window.NKNet = (function () {
       clients.push(c);
     });
   }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) clients.forEach((c) => c.kick()); });
 
   // ---- Claude artifact: room presence (live) + db (lasting)
   let room = null, db = null, named = null, unsubs = [], dbBusy = {}, dbNext = {};
